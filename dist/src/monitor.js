@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { createReplyPrefixOptions } from "openclaw/plugin-sdk/channel-reply-options-runtime";
 import { createWebhookInFlightLimiter, readWebhookBodyOrReject, registerWebhookTargetWithPluginRoute, resolveWebhookPath, withResolvedWebhookRequestPipeline, } from "openclaw/plugin-sdk/webhook-ingress";
 import { resolveInboundRouteEnvelopeBuilderWithRuntime } from "openclaw/plugin-sdk/inbound-envelope";
+import { buildAgentText, describeAttachment, isViewableMedia, transcribedIndexes, } from "./attachments.js";
 import { postBinderMessage, syncBinderCommands, uploadBinderMedia } from "./api.js";
 import { getBinderRuntime } from "./runtime.js";
 import { setBinderLastMessageId } from "./channel.js";
@@ -10,6 +11,13 @@ import { setBinderSessionGroupId } from "./scheduling-tools.js";
 import { binderLog, binderError } from "./log.js";
 /** Binder's server-side limit on `attachment_ids` per message. */
 const MAX_ATTACHMENTS_PER_MESSAGE = 10;
+/**
+ * The Binder webhook contract version this plugin is written against, sent by
+ * Binder as `X-Binder-Version`. v2 added `thread_parent`. A received version
+ * higher than this means the contract moved on — re-read the changelog
+ * (`/docs/agents/webhook-changelog.md`) before assuming a bug.
+ */
+const TARGETED_BINDER_WEBHOOK_VERSION = 2;
 /**
  * Sign an outbound body the same way Binder signs inbound requests.
  *
@@ -30,34 +38,36 @@ function verifyBinderSignature(body, signature, secret) {
     }
     return timingSafeEqual(a, b);
 }
-/**
- * Media the agent runtime can look at directly (images, audio, video) versus
- * everything else (documents), which is only mentioned as a link in the text.
- */
-function isViewableMedia(attachment) {
-    return /^(image|audio|video)\//i.test(attachment.type ?? "");
+/** `sender: text [attachment: ...]` for one message, or "" when it is empty. */
+function formatEntryLine(m) {
+    const sender = m.sender.name || m.sender.username || m.sender.id;
+    const content = (m.content ?? "").trim();
+    // An attachment-only turn used to be filtered out entirely, which
+    // silently erased "user posted a screenshot" from the context.
+    const attachments = (m.attachments ?? [])
+        .map((a) => `[attachment: ${describeAttachment(a)} ${a.url}]`)
+        .join(" ");
+    const line = [content, attachments].filter(Boolean).join(" ");
+    return line ? `${sender}: ${line}` : "";
 }
-/** `photo.png (image/png)` — used in history lines and body placeholders. */
-function describeAttachment(attachment) {
-    return `${attachment.name || attachment.id} (${attachment.type || "unknown"})`;
+/**
+ * The thread's originating message, pinned as the topic anchor ahead of the
+ * recent turns. Empty string when there is no parent (top-level mention, a v1
+ * backend, or a deleted/empty starting message), so the caller can concatenate
+ * it unconditionally.
+ */
+function formatThreadParentContext(parent) {
+    if (!parent) {
+        return "";
+    }
+    const line = formatEntryLine(parent);
+    return line ? `[Thread topic]\n${line}\n\n` : "";
 }
 function formatHistoryContext(history) {
     if (!history || history.length === 0) {
         return "";
     }
-    const lines = history
-        .map((m) => {
-        const sender = m.sender.name || m.sender.username || m.sender.id;
-        const content = (m.content ?? "").trim();
-        // An attachment-only turn used to be filtered out entirely, which
-        // silently erased "user posted a screenshot" from the context.
-        const attachments = (m.attachments ?? [])
-            .map((a) => `[attachment: ${describeAttachment(a)} ${a.url}]`)
-            .join(" ");
-        const line = [content, attachments].filter(Boolean).join(" ");
-        return line ? `${sender}: ${line}` : "";
-    })
-        .filter(Boolean);
+    const lines = history.map(formatEntryLine).filter(Boolean);
     if (lines.length === 0) {
         return "";
     }
@@ -116,6 +126,7 @@ async function handleBinderWebhookRequest(req, res) {
             const rawBody = bodyResult.value;
             const signatureHeader = req.headers["x-binder-signature"];
             const timestampHeader = req.headers["x-binder-timestamp"];
+            const versionHeader = req.headers["x-binder-version"];
             if (!signatureHeader) {
                 res.statusCode = 401;
                 res.end("missing signature");
@@ -131,6 +142,12 @@ async function handleBinderWebhookRequest(req, res) {
                 res.statusCode = 401;
                 res.end("invalid signature");
                 return true;
+            }
+            // Only log when the contract moved past what we target — a quiet signal
+            // that this plugin may need updating, without a line per webhook.
+            const receivedVersion = versionHeader ? parseInt(versionHeader, 10) : NaN;
+            if (!isNaN(receivedVersion) && receivedVersion > TARGETED_BINDER_WEBHOOK_VERSION) {
+                target.runtime.log?.(`[${target.account.accountId}] Binder webhook contract v${receivedVersion} is newer than the v${TARGETED_BINDER_WEBHOOK_VERSION} this plugin targets — see /docs/agents/webhook-changelog.md`);
             }
             let payload;
             try {
@@ -203,30 +220,26 @@ async function processBinderEvent(event, data, target) {
         : strippedBody;
     const attachments = data.attachments ?? [];
     const viewableMedia = attachments.filter(isViewableMedia);
-    const otherAttachments = attachments.filter((a) => !isViewableMedia(a));
     binderLog(verbose, "processBinderEvent: attachments=", attachments.length, "viewable=", viewableMedia.length);
     if (!agentBody && attachments.length === 0) {
         binderLog(verbose, "processBinderEvent: empty body, dropping");
         return;
     }
-    // An attachment-only message (image with no caption) is a real turn: give
-    // the agent a body describing what arrived instead of dropping the event.
-    // Non-viewable attachments (documents) are always listed as links since the
-    // runtime cannot render them.
-    const attachmentNote = otherAttachments.length > 0
-        ? otherAttachments.map((a) => `[attachment: ${describeAttachment(a)} ${a.url}]`).join(" ")
-        : "";
-    const mediaNote = !agentBody && viewableMedia.length > 0
-        ? `[${viewableMedia.length === 1 ? "attachment" : `${viewableMedia.length} attachments`}: ${viewableMedia.map(describeAttachment).join(", ")}]`
-        : "";
-    const cleanBody = [agentBody, mediaNote, attachmentNote].filter(Boolean).join(" ");
-    // The webhook only carries the single triggering message; `history` (when
-    // the Binder backend sends it) adds the recent thread turns from other
-    // senders that this bot's local session never saw. Prepended as plain
-    // context, not folded into RawBody/CommandBody so command parsing still
-    // sees only the actual trigger message.
+    // An attachment-only message (a voice message, an image with no caption) is a
+    // real turn: give the agent a body describing what arrived instead of
+    // dropping the event.
+    const cleanBody = buildAgentText(agentBody, attachments);
+    // The webhook only carries the single triggering message; `thread_parent`
+    // (the thread's starting post) and `history` (the recent thread turns) add
+    // the context this bot's local session never saw. Both are prepended as
+    // plain context — topic anchor first, then recent turns — and are NOT folded
+    // into RawBody/CommandBody so command parsing still sees only the actual
+    // trigger message. On a v1 backend `thread_parent` is absent and the starting
+    // message arrives at the front of `history` instead; both paths degrade to
+    // empty strings, so the concatenation is safe either way.
+    const threadParentContext = isDm ? "" : formatThreadParentContext(data.thread_parent);
     const historyContext = isDm ? "" : formatHistoryContext(data.history);
-    const bodyWithContext = historyContext + cleanBody;
+    const bodyWithContext = threadParentContext + historyContext + cleanBody;
     const core = getBinderRuntime();
     if (!core) {
         runtime.error?.(`[${account.accountId}] processBinderEvent: getBinderRuntime returned null/undefined`);
@@ -269,6 +282,7 @@ async function processBinderEvent(event, data, target) {
                 MediaType: viewableMedia[0].type,
                 MediaUrls: viewableMedia.map((a) => a.url),
                 MediaTypes: viewableMedia.map((a) => a.type),
+                MediaTranscribedIndexes: transcribedIndexes(viewableMedia),
             }
             : {}),
         From: `binder:${data.sender.id}`,
