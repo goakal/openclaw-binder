@@ -10,6 +10,13 @@ import {
 } from "openclaw/plugin-sdk/webhook-ingress";
 import { resolveInboundRouteEnvelopeBuilderWithRuntime } from "openclaw/plugin-sdk/inbound-envelope";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import {
+  buildAgentText,
+  describeAttachment,
+  isViewableMedia,
+  transcribedIndexes,
+  type BinderAttachment,
+} from "./attachments.js";
 import type { ResolvedBinderAccount } from "./accounts.js";
 import { postBinderMessage, syncBinderCommands, uploadBinderMedia } from "./api.js";
 import { getBinderRuntime } from "./runtime.js";
@@ -46,19 +53,6 @@ export type BinderMonitorOptions = {
 
 /** Binder's server-side limit on `attachment_ids` per message. */
 const MAX_ATTACHMENTS_PER_MESSAGE = 10;
-
-/**
- * An attachment on an inbound Binder message. `url` is a public asset URL,
- * so it can be handed to the agent runtime as media without extra auth.
- */
-type BinderAttachment = {
-  id: string;
-  url: string;
-  name: string;
-  /** MIME type, e.g. "image/png". */
-  type: string;
-  size: number;
-};
 
 type BinderHistoryEntry = {
   message_id: string;
@@ -138,19 +132,6 @@ function verifyBinderSignature(body: string, signature: string, secret: string):
     return false;
   }
   return timingSafeEqual(a, b);
-}
-
-/**
- * Media the agent runtime can look at directly (images, audio, video) versus
- * everything else (documents), which is only mentioned as a link in the text.
- */
-function isViewableMedia(attachment: BinderAttachment): boolean {
-  return /^(image|audio|video)\//i.test(attachment.type ?? "");
-}
-
-/** `photo.png (image/png)` — used in history lines and body placeholders. */
-function describeAttachment(attachment: BinderAttachment): string {
-  return `${attachment.name || attachment.id} (${attachment.type || "unknown"})`;
 }
 
 /** `sender: text [attachment: ...]` for one message, or "" when it is empty. */
@@ -379,7 +360,6 @@ async function processBinderEvent(
 
   const attachments = data.attachments ?? [];
   const viewableMedia = attachments.filter(isViewableMedia);
-  const otherAttachments = attachments.filter((a) => !isViewableMedia(a));
   binderLog(
     verbose,
     "processBinderEvent: attachments=", attachments.length,
@@ -391,17 +371,10 @@ async function processBinderEvent(
     return;
   }
 
-  // An attachment-only message (image with no caption) is a real turn: give
-  // the agent a body describing what arrived instead of dropping the event.
-  // Non-viewable attachments (documents) are always listed as links since the
-  // runtime cannot render them.
-  const attachmentNote = otherAttachments.length > 0
-    ? otherAttachments.map((a) => `[attachment: ${describeAttachment(a)} ${a.url}]`).join(" ")
-    : "";
-  const mediaNote = !agentBody && viewableMedia.length > 0
-    ? `[${viewableMedia.length === 1 ? "attachment" : `${viewableMedia.length} attachments`}: ${viewableMedia.map(describeAttachment).join(", ")}]`
-    : "";
-  const cleanBody = [agentBody, mediaNote, attachmentNote].filter(Boolean).join(" ");
+  // An attachment-only message (a voice message, an image with no caption) is a
+  // real turn: give the agent a body describing what arrived instead of
+  // dropping the event.
+  const cleanBody = buildAgentText(agentBody, attachments);
 
   // The webhook only carries the single triggering message; `thread_parent`
   // (the thread's starting post) and `history` (the recent thread turns) add
@@ -461,6 +434,7 @@ async function processBinderEvent(
         MediaType: viewableMedia[0].type,
         MediaUrls: viewableMedia.map((a) => a.url),
         MediaTypes: viewableMedia.map((a) => a.type),
+        MediaTranscribedIndexes: transcribedIndexes(viewableMedia),
       }
       : {}),
     From: `binder:${data.sender.id}`,
